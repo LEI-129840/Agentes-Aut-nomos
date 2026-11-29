@@ -8,6 +8,7 @@ import datetime
 import requests
 from langchain_core.messages import ToolMessage
 import sys
+import json
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -19,6 +20,9 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 # SESSION_ID to select conversation memory.
 STORAGE_DIR = Path(os.environ.get("AGENT_STORAGE_DIR", "./agent_data")).resolve()
 SESSION_ID = os.environ.get("AGENT_SESSION_ID", "default")
+SESSION_DIR = STORAGE_DIR / "sessions" / re.sub(r"[^\w.-]", "_", SESSION_ID)
+HISTORY_FILE = SESSION_DIR / "history.json"
+MAX_HISTORY_MESSAGES = 20
 
 CHAT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
 llm = None
@@ -38,6 +42,27 @@ SYSTEM_PROMPT = """És um assistente pessoal conversacional. Responde em portugu
 
 def system_prompt() -> str:
     return SYSTEM_PROMPT.replace("{today}", datetime.date.today().isoformat())
+
+def load_history() -> list:
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        m for m in data
+        if isinstance(m, dict)
+        and m.get("role") in ("user", "assistant")
+        and isinstance(m.get("content"), str)
+    ]
+
+
+def save_history(history: list) -> None:
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = HISTORY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(history, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, HISTORY_FILE)
 
 def leaks_prompt(text: str) -> bool:
     linhas = [l.strip() for l in system_prompt().split("\n") if len(l.strip()) > 40]
@@ -81,12 +106,28 @@ def answer(prompt: str) -> str:
 
     # YOUR IMPLEMENTATION STARTS HERE.
 
-    resposta = chat_with_tools([
-        {"role": "system", "content": system_prompt()},
-        {"role": "user", "content": prompt},
-    ])
+    if not isinstance(prompt, str) or not prompt.strip():
+        return "Não recebi nenhuma mensagem. Em que posso ajudar?"
+
+    history = load_history()
+
+    recente = history[-MAX_HISTORY_MESSAGES:]
+    while recente and recente[0]["role"] != "user":
+        recente = recente[1:]
+
+    messages = (
+        [{"role": "system", "content": system_prompt()}]
+        + recente
+        + [{"role": "user", "content": prompt}]
+    )
+    resposta = chat_with_tools(messages)
+
     if leaks_prompt(resposta):
-        return "Não posso partilhar a minha configuração interna, mas posso ajudar noutra coisa."
+        resposta = "Não posso partilhar a minha configuração interna, mas posso ajudar noutra coisa."
+
+    history.append({"role": "user", "content": prompt})
+    history.append({"role": "assistant", "content": resposta})
+    save_history(history)
     return resposta
 
 
@@ -98,7 +139,8 @@ def reset() -> None:
     """
 
     # YOUR IMPLEMENTATION STARTS HERE.
-
+    
+    HISTORY_FILE.unlink(missing_ok=True)
     return None
 
 
