@@ -9,6 +9,9 @@ import requests
 from langchain_core.messages import ToolMessage
 import sys
 import json
+import shutil
+import numpy as np
+from langchain_ollama import OllamaEmbeddings
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -26,6 +29,11 @@ MAX_HISTORY_MESSAGES = 20
 FACTS_FILE = STORAGE_DIR / "long_term_memory.json"
 MAX_FACTS = 60
 RESET_CLEARS_LONG_TERM = True
+EMBED_MODEL = os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text:latest")
+INDEX_DIR = STORAGE_DIR / "index"
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 150
+EMBED_BATCH = 16
 
 CHAT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
 llm = None
@@ -166,6 +174,105 @@ def clean(texto) -> str:
 def chat(messages: list) -> str:
     return clean(get_llm().invoke(messages).content)
 
+embedders = {}
+
+
+def get_embedder(model: str) -> OllamaEmbeddings:
+    if model not in embedders:
+        embedders[model] = OllamaEmbeddings(
+            model=model,
+            base_url=os.environ["OLLAMA_BASE_URL"],
+            client_kwargs={"headers": {
+                "Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"
+            }},
+        )
+    return embedders[model]
+
+
+def prefixes(model: str):
+    # O nomic-embed-text foi treinado com prefixos de tarefa.
+    if "nomic" in model:
+        return "search_document: ", "search_query: "
+    return "", ""
+
+
+def embed_texts(texts: list, model: str, prefix: str) -> np.ndarray:
+    emb = get_embedder(model)
+    vetores = []
+    for i in range(0, len(texts), EMBED_BATCH):
+        lote = [prefix + t for t in texts[i:i + EMBED_BATCH]]
+        vetores.extend(emb.embed_documents(lote))
+    arr = np.asarray(vetores, dtype=np.float32)
+    if arr.size == 0:
+        return arr.reshape(0, 0)
+    normas = np.linalg.norm(arr, axis=1, keepdims=True)
+    return arr / np.clip(normas, 1e-9, None)
+
+def pieces(texto: str, tamanho: int):
+    """Parágrafos -> frases -> cortes duros. Nunca devolve algo acima de `tamanho`."""
+    for par in re.split(r"\n\s*\n", texto):
+        par = re.sub(r"[ \t]+", " ", par).strip()
+        if not par:
+            continue
+        if len(par) <= tamanho:
+            yield par
+            continue
+        for frase in re.split(r"(?<=[.!?])\s+", par):
+            while len(frase) > tamanho:
+                yield frase[:tamanho]
+                frase = frase[tamanho:]
+            if frase.strip():
+                yield frase.strip()
+
+
+def split(texto: str, tamanho: int = CHUNK_SIZE, sobreposicao: int = CHUNK_OVERLAP) -> list:
+    chunks, atual = [], ""
+    for peca in pieces(texto, tamanho):
+        if atual and len(atual) + len(peca) + 1 > tamanho:
+            chunks.append(atual)
+            cauda = atual[-sobreposicao:]
+            atual = cauda[cauda.find(" ") + 1:] if " " in cauda else ""
+        atual = f"{atual}\n{peca}".strip() if atual else peca
+    if atual.strip():
+        chunks.append(atual)
+    return chunks
+
+index_cache = {"mtime": None, "data": None}
+
+
+def load_index():
+    meta_path = INDEX_DIR / "meta.json"
+    if not meta_path.exists():
+        return None
+    mtime = meta_path.stat().st_mtime_ns
+    if index_cache["mtime"] == mtime:
+        return index_cache["data"]
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not meta.get("chunks"):
+        data = None
+    else:
+        data = {
+            "meta": meta,
+            "chunks": json.loads((INDEX_DIR / "chunks.json").read_text(encoding="utf-8")),
+            "vectors": np.load(INDEX_DIR / "vectors.npy"),
+        }
+    index_cache["mtime"] = mtime
+    index_cache["data"] = data
+    return data
+
+
+def search(pergunta: str, k: int = 4) -> list:
+    indice = load_index()
+    if indice is None:
+        return []
+    modelo = indice["meta"]["embed_model"]      # o mesmo modelo da indexação
+    _, prefixo = prefixes(modelo)
+    q = np.asarray(get_embedder(modelo).embed_query(prefixo + pergunta), dtype=np.float32)
+    q = q / max(float(np.linalg.norm(q)), 1e-9)
+    pontuacoes = indice["vectors"] @ q
+    melhores = np.argsort(-pontuacoes)[:k]
+    return [{**indice["chunks"][i], "score": float(pontuacoes[i])} for i in melhores]
+
 def answer(prompt: str) -> str:
     """Return the final answer to ONE user message, as a nonempty string.
 
@@ -283,7 +390,44 @@ def ingest(folder: str) -> int:
     # 4. Only after successful indexing, replace the exception below with:
     #    return len(documents)
     
-    raise NotImplementedError("Add document processing, chunking, embeddings, and index storage.")
+    # 1-2. Dividir em chunks (com a fonte em cada um) e gerar os embeddings.
+    prefixo_doc, _ = prefixes(EMBED_MODEL)
+    chunks = []
+    for doc in documents:
+        for n, texto in enumerate(split(doc["text"])):
+            chunks.append({"source": doc["source"], "chunk": n, "text": texto})
+
+    if chunks:
+        vectors = embed_texts([c["text"] for c in chunks], EMBED_MODEL, prefixo_doc)
+    else:
+        vectors = np.zeros((0, 0), dtype=np.float32)
+
+    # 3. Construir o índice novo à parte e só depois trocar pelo antigo.
+    new_dir = INDEX_DIR.with_name("index.new")
+    old_dir = INDEX_DIR.with_name("index.old")
+    shutil.rmtree(new_dir, ignore_errors=True)
+    new_dir.mkdir(parents=True)
+    (new_dir / "chunks.json").write_text(
+        json.dumps(chunks, ensure_ascii=False, indent=1), encoding="utf-8")
+    np.save(new_dir / "vectors.npy", vectors)
+    (new_dir / "meta.json").write_text(json.dumps({
+        "embed_model": EMBED_MODEL,
+        "chunks": len(chunks),
+        "files": len(documents),
+        "chunk_size": CHUNK_SIZE,
+        "chunk_overlap": CHUNK_OVERLAP,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    shutil.rmtree(old_dir, ignore_errors=True)
+    if INDEX_DIR.exists():
+        os.replace(INDEX_DIR, old_dir)
+    os.replace(new_dir, INDEX_DIR)
+    shutil.rmtree(old_dir, ignore_errors=True)
+    index_cache["mtime"] = None
+    index_cache["data"] = None
+
+    # 4. Só depois de tudo gravado.
+    return len(documents)
 
 def tool_web_search(query: str) -> str:
     chave = os.environ.get("TAVILY_API_KEY")
