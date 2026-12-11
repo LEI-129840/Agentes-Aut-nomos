@@ -184,15 +184,33 @@ def chat(messages: list) -> str:
 embedders = {}
 
 
-def get_embedder(model: str) -> OllamaEmbeddings:
-    if model not in embedders:
-        embedders[model] = OllamaEmbeddings(
-            model=model,
-            base_url=os.environ["OLLAMA_BASE_URL"],
-            client_kwargs={"headers": {
-                "Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"
-            }},
+class GatewayEmbedder:
+    """Embeddings pedidos diretamente à gateway (POST /api/embed)."""
+
+    def __init__(self, model: str):
+        self.model = model
+
+    def _post(self, texts: list) -> list:
+        r = requests.post(
+            f"{os.environ['OLLAMA_BASE_URL'].rstrip('/')}/api/embed",
+            headers={"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"},
+            json={"model": self.model, "input": texts},
+            timeout=120,
         )
+        if not r.ok:
+            raise RuntimeError(f"Embeddings falharam ({r.status_code}): {r.text[:200]}")
+        return r.json()["embeddings"]
+
+    def embed_documents(self, texts: list) -> list:
+        return self._post(list(texts))
+
+    def embed_query(self, text: str) -> list:
+        return self._post([text])[0]
+
+
+def get_embedder(model: str) -> GatewayEmbedder:
+    if model not in embedders:
+        embedders[model] = GatewayEmbedder(model)
     return embedders[model]
 
 
@@ -239,6 +257,8 @@ def split(texto: str, tamanho: int = CHUNK_SIZE, sobreposicao: int = CHUNK_OVERL
             chunks.append(atual)
             cauda = atual[-sobreposicao:]
             atual = cauda[cauda.find(" ") + 1:] if " " in cauda else ""
+            if len(atual) + len(peca) + 1 > tamanho:
+                atual = ""
         atual = f"{atual}\n{peca}".strip() if atual else peca
     if atual.strip():
         chunks.append(atual)
@@ -291,7 +311,11 @@ def answer(prompt: str) -> str:
     facts = load_facts()
 
     # 1. Recuperar os segmentos relevantes dos documentos (RAG)
-    resultados = search(prompt, k=RAG_TOP_K)
+    try:
+        resultados = search(prompt, k=RAG_TOP_K)
+    except Exception as erro:
+        print(f"[aviso] pesquisa nos documentos falhou: {erro}", file=sys.stderr)
+        resultados = []
 
     # 2. Filtrar os resultados pela relevância
     relevantes = [
