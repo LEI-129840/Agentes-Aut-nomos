@@ -10,6 +10,7 @@ from langchain_core.messages import ToolMessage
 import sys
 import json
 import shutil
+import time
 import numpy as np
 from langchain_ollama import OllamaEmbeddings
 
@@ -126,10 +127,13 @@ def update_facts(facts: list, mensagem: str) -> list:
         {"factos_atuais": facts, "mensagem_do_utilizador": mensagem},
         ensure_ascii=False,
     )
-    resp = get_llm().invoke([
-        {"role": "system", "content": MEMORY_PROMPT},
-        {"role": "user", "content": pedido},
-    ])
+    resp = invoke_with_retry(
+        get_llm().invoke,
+        [
+            {"role": "system", "content": MEMORY_PROMPT},
+            {"role": "user", "content": pedido},
+        ],
+    )
     texto = resp.content if isinstance(resp.content, str) else ""
     texto = re.sub(r"<think>.*?</think>", "", texto, flags=re.DOTALL)
 
@@ -162,13 +166,36 @@ def get_llm() -> ChatOllama:
     global llm
     if llm is None:
         llm = ChatOllama(
-            model= CHAT_MODEL,
+            model=CHAT_MODEL,
             base_url=os.environ["OLLAMA_BASE_URL"],
             temperature=0.3,
             client_kwargs={"headers": {"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"
                         }},
                     )
     return llm 
+
+def invoke_with_retry(fn, *args, max_retries: int = 7, base_delay: float = 2.5, **kwargs):
+    for attempt in range(max_retries):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            msg = str(e).lower()
+            is_retryable = any(
+                token in msg
+                for token in (
+                    "429",
+                    "502",
+                    "503",
+                    "504",
+                    "maximum concurrent ollama requests exceeded",
+                    "timed out",
+                    "timeout",
+                )
+            )
+            print(f"[retry {attempt+1}/{max_retries}] 429, a aguardar...", file=sys.stderr)
+            if not is_retryable or attempt == max_retries - 1:
+                raise
+            time.sleep(base_delay * (attempt + 1) + 0.5)
 
 def clean(texto) -> str:
     texto = texto if isinstance(texto, str) else ""
@@ -179,7 +206,7 @@ def clean(texto) -> str:
 
 
 def chat(messages: list) -> str:
-    return clean(get_llm().invoke(messages).content)
+    return clean(invoke_with_retry(get_llm().invoke, messages).content)
 
 embedders = {}
 
@@ -187,19 +214,36 @@ embedders = {}
 class GatewayEmbedder:
     """Embeddings pedidos diretamente à gateway (POST /api/embed)."""
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, timeout: float = 25.0, max_retries: int = 7):
         self.model = model
+        self.timeout = timeout
+        self.max_retries = max_retries
 
     def _post(self, texts: list) -> list:
-        r = requests.post(
-            f"{os.environ['OLLAMA_BASE_URL'].rstrip('/')}/api/embed",
-            headers={"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"},
-            json={"model": self.model, "input": texts},
-            timeout=120,
-        )
-        if not r.ok:
+        url = f"{os.environ['OLLAMA_BASE_URL'].rstrip('/')}/api/embed"
+        headers = {"Authorization": f"Bearer {os.environ['OLLAMA_API_KEY']}"}
+        payload = {"model": self.model, "input": texts}
+
+        for attempt in range(self.max_retries):
+            try:
+                r = requests.post(url, headers=headers, json=payload, timeout=self.timeout)
+            except requests.Timeout as exc:
+                if attempt < self.max_retries - 1:
+                    time.sleep(2.5 * (attempt + 1) + 0.5)
+                    continue
+                raise RuntimeError(f"Embeddings excederam o tempo limite ({self.timeout}s).") from exc
+            except requests.RequestException as exc:
+                if attempt < self.max_retries - 1:
+                    time.sleep(2.5 * (attempt + 1) + 0.5)
+                    continue
+                raise RuntimeError(f"Erro de rede nos embeddings: {exc}") from exc
+
+            if r.ok:
+                return r.json()["embeddings"]
+            if r.status_code in (429, 502, 503, 504) and attempt < self.max_retries - 1:
+                time.sleep(2.5 * (attempt + 1) + 0.5)
+                continue
             raise RuntimeError(f"Embeddings falharam ({r.status_code}): {r.text[:200]}")
-        return r.json()["embeddings"]
 
     def embed_documents(self, texts: list) -> list:
         return self._post(list(texts))
@@ -568,7 +612,7 @@ def chat_with_tools(messages: list) -> str:
     llm = get_llm().bind_tools(TOOLS)
     messages = list(messages)
     for _ in range(MAX_TOOL_ROUNDS):
-        resp = llm.invoke(messages)
+        resp = invoke_with_retry(llm.invoke, messages)
         if not resp.tool_calls:
             return clean(resp.content)
         messages.append(resp)
@@ -578,7 +622,7 @@ def chat_with_tools(messages: list) -> str:
                 content=run_tool(call["name"], call["args"]),
                 tool_call_id=call["id"],
             ))
-    return clean(get_llm().invoke(messages).content)
+    return clean(invoke_with_retry(get_llm().invoke, messages).content)
 
 def main() -> None:
     print("Agente pronto. Comandos: /reset, /ingest <pasta>, /sair")
